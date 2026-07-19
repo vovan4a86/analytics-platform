@@ -1,15 +1,9 @@
-{
-    auto_https off
-    admin off
-}
-
 :80 {
     root * /app/public
+    encode gzip zstd
     php_server
-    file_server
-    encode zstd gzip
     log {
         output stderr
-        format console
+        format json
     }
 }

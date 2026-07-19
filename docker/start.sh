@@ -4,7 +4,33 @@ set -e
 echo "🚀 Analytics Platform - Initializing..."
 
 # ==============================================
-# 1. Инициализация .env файла
+# 1. Установка Composer зависимостей
+# ==============================================
+if [ ! -d "/app/vendor" ] || [ ! -f "/app/vendor/autoload.php" ]; then
+    echo "📦 Installing Composer dependencies..."
+    composer install \
+        --no-interaction \
+        --optimize-autoloader
+    echo "   ✅ Dependencies installed"
+else
+    echo "📦 Composer dependencies already installed"
+    if [ -f "/app/composer.lock" ]; then
+        LOCK_HASH=$(md5sum /app/composer.lock 2>/dev/null | cut -d' ' -f1 || echo "")
+        VENDOR_HASH=$(find /app/vendor -name "*.php" -exec md5sum {} \; 2>/dev/null | md5sum | cut -d' ' -f1 || echo "")
+
+        if [ -f "/tmp/composer_lock_hash" ]; then
+            OLD_HASH=$(cat /tmp/composer_lock_hash)
+            if [ "$LOCK_HASH" != "$OLD_HASH" ]; then
+                echo "   ⚡ composer.lock changed, updating dependencies..."
+                composer install --no-interaction --optimize-autoloader
+            fi
+        fi
+        echo "$LOCK_HASH" > /tmp/composer_lock_hash
+    fi
+fi
+
+# ==============================================
+# 2. Инициализация .env файла
 # ==============================================
 if [ ! -f /app/.env ]; then
     echo "📝 Creating .env file..."
@@ -46,19 +72,18 @@ KAFKA_BROKERS=kafka:9092
 OCTANE_SERVER=frankenphp
 OCTANE_HTTPS=false
 OCTANE_WORKERS=4
+OCTANE_MAX_REQUESTS=1000
 ENVEOF
         echo "   ✅ Created default .env"
     fi
-else
-    echo "📝 .env file already exists"
 fi
 
 # ==============================================
-# 2. Генерация APP_KEY
+# 3. Генерация APP_KEY
 # ==============================================
 echo "🔑 Checking application key..."
 
-if grep -q "APP_KEY=$\|APP_KEY=$" /app/.env || ! grep -q "APP_KEY=" /app/.env; then
+if grep -q "APP_KEY=$\|APP_KEY=$" /app/.env 2>/dev/null || ! grep -q "APP_KEY=" /app/.env 2>/dev/null; then
     echo "   ⚡ Generating new APP_KEY..."
     php artisan key:generate --force
     echo "   ✅ APP_KEY generated"
@@ -74,7 +99,16 @@ else
 fi
 
 # ==============================================
-# 3. Ожидание сервисов
+# 4. Установка Octane (если еще не установлен)
+# ==============================================
+if [ ! -f "/app/config/octane.php" ]; then
+    echo "🔥 Installing Laravel Octane..."
+    php artisan octane:install --server=frankenphp
+    echo "   ✅ Octane installed"
+fi
+
+# ==============================================
+# 5. Ожидание сервисов
 # ==============================================
 echo "⏳ Waiting for services..."
 
@@ -94,19 +128,26 @@ if [ -n "$REDIS_HOST" ]; then
 fi
 
 # ==============================================
-# 4. Миграции и кэш
+# 6. Миграции и кэш
 # ==============================================
 echo "📦 Running database migrations..."
 php artisan migrate --force --no-interaction 2>/dev/null || echo "   ⚠️  No migrations or migration failed"
 
-echo "⚡ Optimizing Laravel..."
-php artisan config:clear 2>/dev/null || true
-php artisan config:cache 2>/dev/null || true
-php artisan route:cache 2>/dev/null || true
-php artisan view:cache 2>/dev/null || true
+# Для разработки НЕ кэшируем конфиги
+if [ "${APP_ENV}" = "local" ] || [ "${APP_DEBUG}" = "true" ]; then
+    echo "⚡ Development mode - clearing caches..."
+    php artisan config:clear 2>/dev/null || true
+    php artisan route:clear 2>/dev/null || true
+    php artisan view:clear 2>/dev/null || true
+else
+    echo "⚡ Production mode - caching configs..."
+    php artisan config:cache 2>/dev/null || true
+    php artisan route:cache 2>/dev/null || true
+    php artisan view:cache 2>/dev/null || true
+fi
 
 # ==============================================
-# 5. Информация о системе
+# 7. Информация о системе
 # ==============================================
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "  🎯 System Information"
@@ -120,21 +161,25 @@ echo "    opcache.enable:    $(php -r 'echo ini_get("opcache.enable");')"
 echo "    opcache.enable_cli: $(php -r 'echo ini_get("opcache.enable_cli");')"
 echo "    jit_buffer_size:   $(php -r 'echo ini_get("opcache.jit_buffer_size");')"
 echo "    jit:               $(php -r 'echo ini_get("opcache.jit");')"
-echo "    memory_consumption: $(php -r 'echo ini_get("opcache.memory_consumption");')"
 echo ""
 echo "  Extensions:"
 php -m | grep -E 'redis|rdkafka|pcntl|pdo_pgsql|opcache' | sed 's/^/    - /'
 echo ""
-echo "  Workers:  ${OCTANE_WORKERS:-4}"
-echo "  Config:   $(php -r 'echo php_ini_loaded_file();')"
-echo "  Scan dir: $(php -r 'echo php_ini_scanned_files();')"
+echo "  Octane Workers: ${OCTANE_WORKERS:-4}"
+echo "  Max Requests:   ${OCTANE_MAX_REQUESTS:-1000}"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
 # ==============================================
-# 6. Запуск FrankenPHP (JIT уже настроен через conf.d)
+# 8. Запуск Octane
 # ==============================================
-echo "🔥 Starting FrankenPHP with JIT enabled..."
+echo "🔥 Starting Laravel Octane with FrankenPHP..."
 echo ""
 
 cd /app
-exec frankenphp run --config /app/Caddyfile
+exec php artisan octane:start \
+    --server=frankenphp \
+    --host=0.0.0.0 \
+    --port=80 \
+    --admin-port=2019 \
+    --workers=${OCTANE_WORKERS:-4} \
+    --max-requests=${OCTANE_MAX_REQUESTS:-1000}

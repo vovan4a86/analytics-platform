@@ -40,6 +40,9 @@ return [
 
     'server' => env('OCTANE_SERVER', 'frankenphp'),
 
+    'workers' => env('OCTANE_WORKERS', 'auto'),
+    'max_requests' => env('OCTANE_MAX_REQUESTS', 1000),
+
     'frankenphp' => [
         'host' => env('OCTANE_HOST', '0.0.0.0'),
         'port' => env('OCTANE_PORT', '80'),
@@ -148,7 +151,14 @@ return [
     ],
 
     'flush' => [
-        //
+        \App\Octane\Middleware\FlushState::class,
+    ],
+
+    'tick' => [
+        'interval' => 10,
+        'listeners' => [
+            \App\Octane\Tick\MonitorMemory::class,
+        ],
     ],
 
     /*

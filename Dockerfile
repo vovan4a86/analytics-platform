@@ -47,13 +47,15 @@ RUN echo "opcache.enable=1" > /usr/local/etc/php/conf.d/99-jit.ini \
     && echo "opcache.memory_consumption=256" >> /usr/local/etc/php/conf.d/99-jit.ini \
     && echo "opcache.interned_strings_buffer=32" >> /usr/local/etc/php/conf.d/99-jit.ini \
     && echo "opcache.max_accelerated_files=50000" >> /usr/local/etc/php/conf.d/99-jit.ini \
-    && echo "opcache.validate_timestamps=0" >> /usr/local/etc/php/conf.d/99-jit.ini \
+    # === КЛЮЧЕВОЕ ИЗМЕНЕНИЕ ДЛЯ РАЗРАБОТКИ ===
+    # Включаем проверку таймстемпов, чтобы видеть изменения без пересборки
+    && echo "opcache.validate_timestamps=1" >> /usr/local/etc/php/conf.d/99-jit.ini \
     && echo "opcache.revalidate_freq=0" >> /usr/local/etc/php/conf.d/99-jit.ini \
     && echo "opcache.file_cache=/tmp/opcache" >> /usr/local/etc/php/conf.d/99-jit.ini
 
 # Общие настройки PHP
 RUN echo "memory_limit=256M" > /usr/local/etc/php/conf.d/99-custom.ini \
-    && echo "date.timezone=UTC" >> /usr/local/etc/php/conf.d/99-custom.ini \
+    && echo "date.timezone=Europe/Moscow" >> /usr/local/etc/php/conf.d/99-custom.ini \
     && echo "max_execution_time=60" >> /usr/local/etc/php/conf.d/99-custom.ini
 
 # Создаём директорию для файлового кэша opcache
@@ -67,25 +69,7 @@ COPY --from=composer:latest /usr/bin/composer /usr/local/bin/composer
 WORKDIR /app
 
 # ==============================================
-# Установка Composer-зависимостей
-# ==============================================
-COPY composer.json composer.lock ./
-RUN composer install \
-    --no-dev \
-    --no-interaction \
-    --optimize-autoloader \
-    --no-scripts
-
-# ==============================================
-# Копирование кода приложения
-# ==============================================
-COPY . .
-
-# Оптимизация автозагрузки
-RUN composer dump-autoload --optimize --no-dev
-
-# ==============================================
-# Настройка прав и директорий
+# Cоздаем структуру директорий
 # ==============================================
 RUN mkdir -p \
     storage/framework/views \
@@ -94,8 +78,7 @@ RUN mkdir -p \
     storage/logs \
     bootstrap/cache \
     /var/log/supervisor \
-    && chown -R www-data:www-data /app \
-    && chmod -R 775 storage bootstrap/cache /var/log/supervisor /tmp/opcache
+    && chmod -R 777 storage bootstrap/cache /var/log/supervisor /tmp/opcache
 
 # ==============================================
 # Конфигурационные файлы
@@ -116,4 +99,4 @@ EXPOSE 80 443 2019
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:80/up || exit 1
 
-CMD ["/usr/bin/supervisord", "-n", "-c", "/etc/supervisor/conf.d/supervisord.conf"]
+CMD ["/usr/local/bin/start.sh"]
