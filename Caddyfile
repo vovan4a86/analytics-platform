@@ -1,0 +1,15 @@
+{
+    auto_https off
+    admin off
+}
+
+:80 {
+    root * /app/public
+    php_server
+    file_server
+    encode zstd gzip
+    log {
+        output stderr
+        format console
+    }
+}
