@@ -1,15 +1,10 @@
 .git
 .gitignore
 .env
-.env.*
 *.md
-README.md
 node_modules
 vendor
 storage/framework/cache/*
-storage/framework/views/*
-storage/framework/sessions/*
-storage/logs/*
 bootstrap/cache/*
 tests
 phpunit.xml

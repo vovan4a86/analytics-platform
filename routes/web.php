@@ -41,3 +41,4 @@ Route::get('/jit-status', function () {
         ],
     ]);
 });
+

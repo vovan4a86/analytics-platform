@@ -1,119 +1,250 @@
 version: '3.8'
 
+# ============================================================
+# СЕРВИС АНАЛИТИКИ В РЕАЛЬНОМ ВРЕМЕНИ
+# Стек: Laravel Octane + FrankenPHP + Apache Kafka + ClickHouse
+# Позволяет: обрабатывать млн событий/сек, строить воронки,
+#            включать/выключать фичи hot-reload без перевыпуска
+# ============================================================
+
 services:
+  # ---------------------------------------------------------------
+  # Основное приложение: Laravel Octane + FrankenPHP
+  # Роль: входной шлюз для событий, бизнес-логика, API
+  # ---------------------------------------------------------------
   app:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: analytics-app
     restart: unless-stopped
+
+    # Пробрасываем порты:
+    # 8080:80     - HTTP-трафик (основной)
+    # 8443:443    - HTTPS (для продакшена)
+    # 2019:2019   - Админка Caddy (встроенная в FrankenPHP)
     ports:
       - "8080:80"
       - "8443:443"
-      - "2019:2019"  # Админка Caddy
+      - "2019:2019"
+
     environment:
+      # Laravel окружение
       - APP_ENV=local
       - APP_DEBUG=true
+
+      # === Базы данных ===
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_DATABASE=analytics
       - DB_USERNAME=admin
       - DB_PASSWORD=secret
-      - OCTANE_WORKERS=4
+
+      # === Кэш и очереди ===
       - REDIS_HOST=redis
+
+      # === Стриминг событий ===
       - KAFKA_BROKERS=kafka:9092
-      - PHPRC=/usr/local/etc/php
+
       # === КЛЮЧЕВОЕ ДЛЯ OCTANE ===
+      # Используем FrankenPHP как Swoole-сервер
       - OCTANE_SERVER=frankenphp
+      # Отключаем HTTPS на уровне Octane (будет на прокси)
       - OCTANE_HTTPS=false
+
+      # Количество воркеров (подберите под CPU)
+      - OCTANE_WORKERS=4
+
+      # PHP конфигурация
+      - PHPRC=/usr/local/etc/php
+
     volumes:
-      # === монтируем код с хоста ===
+      # Монтируем код с хоста для разработки (hot-reload)
       - .:/app
-      # Исключаем vendor из маунта (будем использовать контейнерный)
+      # Исключаем vendor (используем контейнерный через composer install)
       - /app/vendor
-      # Исключаем node_modules если есть
+      # Исключаем node_modules если есть фронтенд
       - /app/node_modules
-      # Сохраняем данные между перезапусками
+      # Персистентные данные приложения
       - app-storage:/app/storage
       - app-bootstrap-cache:/app/bootstrap/cache
+
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      kafka:
+        condition: service_started
+
     networks:
       - analytics-network
 
+  # ---------------------------------------------------------------
+  # PostgreSQL: основная реляционная БД
+  # Роль: хранит пользователей, метаданные событий, настройки
+  # ---------------------------------------------------------------
   postgres:
     image: postgres:16-alpine
     container_name: analytics-postgres
     restart: unless-stopped
+
     environment:
       POSTGRES_DB: analytics
       POSTGRES_USER: admin
       POSTGRES_PASSWORD: secret
+
     ports:
       # Прокидываем на нестандартный порт, чтобы не конфликтовать с локальным Postgres
       - "5433:5432"
+
     volumes:
       - postgres-data:/var/lib/postgresql/data
+
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U admin -d analytics"]
       interval: 5s
       timeout: 5s
       retries: 5
+
     networks:
       - analytics-network
 
+  # ---------------------------------------------------------------
+  # Redis: кэш, сессии, очереди, pub/sub для feature flags
+  # Роль: быстрый in-memory кэш + брокер для real-time команд
+  # ---------------------------------------------------------------
   redis:
     image: redis:7-alpine
     container_name: analytics-redis
     restart: unless-stopped
+
     ports:
       - "6380:6379"
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+
+    # Сохраняем данные на диск
+    # Ограничение памяти
+    # LRU-политика удаления
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 5
+
     networks:
       - analytics-network
 
+  # ---------------------------------------------------------------
+  # Zookeeper: координатор для Kafka
+  # Роль: управляет кластером Kafka, хранит метаданные топиков
+  # ---------------------------------------------------------------
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
     container_name: analytics-zookeeper
+
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_TICK_TIME: 2000  # Интервал heartbeat в мс
+
     ports:
       - "2182:2181"
+
     networks:
       - analytics-network
 
+  # ---------------------------------------------------------------
+  # Apache Kafka: шина данных для событий
+  # Роль: принимает миллионы событий, буферизирует, распределяет
+  #       по потребителям (воронки, аналитика, feature flags)
+  # ---------------------------------------------------------------
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     container_name: analytics-kafka
+
     ports:
       - "9093:9092"
+
     environment:
+      # Уникальный ID брокера в кластере
       KAFKA_BROKER_ID: 1
+
+      # Подключаемся к Zookeeper
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+
+      # ВАЖНО: внутренний адрес для других контейнеров
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+
+      # Для dev-окружения ставим 1 (в продакшене >=3)
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
     depends_on:
       - zookeeper
+
     networks:
       - analytics-network
 
+  # ---------------------------------------------------------------
+  # ClickHouse: колоночная БД для аналитики в реальном времени
+  # Роль: принимает данные из Kafka, строит воронки, выдает
+  #       агрегаты за миллисекунды на миллиардах строк
+  # ---------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    container_name: analytics-clickhouse
+    restart: unless-stopped
+
+    ports:
+      - "8123:8123"   # HTTP-интерфейс (для запросов)
+      - "9000:9000"   # Нативный TCP-протокол (для вставки данных)
+      - "9009:9009"   # Межсерверное взаимодействие (для кластеризации)
+
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d  # Скрипты инициализации
+
+    environment:
+      # НОВЫЙ ФОРМАТ (ClickHouse 23.+)
+      CLICKHOUSE_DATABASE: analytics
+      CLICKHOUSE_USER: admin
+      CLICKHOUSE_PASSWORD: secret
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8123/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+    networks:
+      - analytics-network
+
+# ---------------------------------------------------------------
+# Сеть: внутренняя изолированная сеть для сервисов
+# ---------------------------------------------------------------
 networks:
   analytics-network:
     driver: bridge
 
+# ---------------------------------------------------------------
+# Тома: персистентные данные (не теряются при перезапуске)
+# ---------------------------------------------------------------
 volumes:
   postgres-data:
+    driver: local
+  clickhouse-data:
     driver: local
   app-storage:
     driver: local
